@@ -11,6 +11,9 @@ Attention types (s_ij = q_i . k_j / sqrt(d_head), causal j <= i):
 
 * ``vanilla`` / ``vanilla_pos``: softmax(s). ``vanilla_pos`` alone has learned absolute
   position embeddings (OPT's, offset 2); every other type has none (NoPE).
+* ``vanilla_rope``: softmax(s) with rotary position embeddings on q and k (GPT-NeoX/Pythia
+  layout: the first ``rope_pct`` of each head's dimensions, halves rotated, base ``rope_theta``).
+  No parameters, so its weights are bit-identical to ``vanilla`` for the same seed.
 * ``alibi``: softmax(s_ij - m_h (i - j)), fixed Press et al. slopes m_h > 0.
 * ``forget``: softmax(s_ij + F_i - F_j), F_i = sum_{t<=i} log sigmoid(w_h . x_t + b_h) (FoX).
 * ``stickbreaking``: A_ij = sigmoid(s_ij) prod_{j<k<=i} (1 - sigmoid(s_ik)), no softmax and
@@ -60,6 +63,33 @@ def alibi_slopes(n_heads: int) -> list[float]:
         return power_of_2(n_heads)
     closest = 2 ** math.floor(math.log2(n_heads))
     return power_of_2(closest) + alibi_slopes(2 * closest)[0::2][: n_heads - closest]
+
+
+def rope_rot_dim(config: ConstrainedOPTConfig) -> int:
+    """Number of rotated dimensions per head (even, >= 2)."""
+    head_dim = config.hidden_size // config.num_attention_heads
+    rot = int(head_dim * config.rope_pct)
+    rot -= rot % 2
+    if rot < 2:
+        raise ValueError(f"rope_pct={config.rope_pct} leaves no rotary dimensions (head_dim {head_dim})")
+    return rot
+
+
+def rope_cos_sin(position_ids: torch.Tensor, rot_dim: int, theta: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """(b, t) positions -> cos, sin of shape (b, 1, t, rot_dim), fp32 (GPT-NeoX: freqs repeated)."""
+    inv_freq = 1.0 / (theta ** (torch.arange(0, rot_dim, 2, device=position_ids.device, dtype=torch.float32) / rot_dim))
+    freqs = position_ids.float()[..., None] * inv_freq  # (b, t, rot_dim / 2)
+    emb = torch.cat([freqs, freqs], dim=-1)[:, None]
+    return emb.cos(), emb.sin()
+
+
+def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Rotate the first cos.shape[-1] dims of x (b, h, t, d) by position; the rest pass through."""
+    rot = cos.shape[-1]
+    x_rot, x_pass = x[..., :rot], x[..., rot:]
+    x1, x2 = x_rot[..., : rot // 2], x_rot[..., rot // 2 :]
+    rotated = torch.cat([-x2, x1], dim=-1)
+    return torch.cat([x_rot * cos + rotated * sin, x_pass], dim=-1)
 
 
 def stickbreaking_weights(scores: torch.Tensor, allowed: torch.Tensor) -> torch.Tensor:
@@ -146,7 +176,12 @@ class ConstrainedOPTAttention(nn.Module):
         b, t, _ = x.shape
         return x.view(b, t, self.num_heads, self.head_dim).transpose(1, 2)
 
-    def forward(self, hidden_states: torch.Tensor, key_padding_mask: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        key_padding_mask: torch.Tensor,
+        rope: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         b, t, _ = hidden_states.shape
         q = self._split(self.q_proj(hidden_states))
         k = self._split(self.k_proj(hidden_states))
@@ -156,6 +191,8 @@ class ConstrainedOPTAttention(nn.Module):
 
         with torch.autocast(device_type=hidden_states.device.type, enabled=False):
             q, k, v = q.float(), k.float(), v.float()
+            if rope is not None:
+                q, k = apply_rope(q, *rope), apply_rope(k, *rope)
             scores = torch.matmul(q, k.transpose(-1, -2)) * self.scaling  # (b, h, t, t)
             weights = self.attention_weights(scores, key_padding_mask, fgate)
             out = torch.matmul(weights, v)
@@ -211,9 +248,14 @@ class ConstrainedOPTDecoderLayer(nn.Module):
         self.fc2 = nn.Linear(config.ffn_dim, config.hidden_size, bias=config.enable_bias)
         self.final_layer_norm = nn.LayerNorm(config.hidden_size, elementwise_affine=affine)
 
-    def forward(self, hidden_states: torch.Tensor, key_padding_mask: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        key_padding_mask: torch.Tensor,
+        rope: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         residual = hidden_states
-        hidden_states = self.self_attn(self.self_attn_layer_norm(hidden_states), key_padding_mask)
+        hidden_states = self.self_attn(self.self_attn_layer_norm(hidden_states), key_padding_mask, rope)
         hidden_states = residual + hidden_states
         residual = hidden_states
         hidden_states = self.fc2(F.relu(self.fc1(self.final_layer_norm(hidden_states))))
@@ -230,6 +272,8 @@ class ConstrainedOPTDecoder(nn.Module):
             )
         else:
             self.embed_positions = None
+        self.rope_rot_dim = rope_rot_dim(config) if config.attn_type == "vanilla_rope" else None
+        self.rope_theta = float(config.rope_theta)
         self.final_layer_norm = nn.LayerNorm(
             config.hidden_size, elementwise_affine=config.layer_norm_elementwise_affine
         )
@@ -250,6 +294,11 @@ class ConstrainedOPTDecoder(nn.Module):
             # Same position ids as HF OPT: count only non-padding tokens.
             position_ids = (torch.cumsum(attention_mask, dim=1) * attention_mask - 1).long()
             hidden_states = hidden_states + self.embed_positions(position_ids + POSITION_OFFSET)
+        rope = None
+        if self.rope_rot_dim is not None:
+            # Same position ids as vanilla_pos (non-padding tokens counted; padding clamped to 0).
+            position_ids = (torch.cumsum(attention_mask, dim=1) * attention_mask - 1).clamp(min=0)
+            rope = rope_cos_sin(position_ids, self.rope_rot_dim, self.rope_theta)
         key_padding_mask = attention_mask.bool()
 
         # HF OPT convention: (embeddings, output of layers 1..L-1, final-LayerNorm(output of layer L)).
@@ -257,7 +306,7 @@ class ConstrainedOPTDecoder(nn.Module):
         for layer in self.layers:
             if all_hidden_states is not None:
                 all_hidden_states.append(hidden_states)
-            hidden_states = layer(hidden_states, key_padding_mask)
+            hidden_states = layer(hidden_states, key_padding_mask, rope)
         hidden_states = self.final_layer_norm(hidden_states)
         if all_hidden_states is not None:
             all_hidden_states.append(hidden_states)

@@ -1,15 +1,15 @@
 """Config for the matched attention-constraint suite.
 
 ``ConstrainedOPTConfig`` is an ``OPTConfig`` plus ``attn_type``. All other settings are the
-same for every attention type. Position embeddings exist only for ``vanilla_pos``; every
-other type is NoPE (the matched comparison).
+same for every attention type. Position embeddings exist only for ``vanilla_pos``, and rotary
+positions only for ``vanilla_rope``; every other type is NoPE (the matched comparison).
 """
 
 from __future__ import annotations
 
 from transformers import OPTConfig
 
-ATTN_TYPES = ("vanilla", "vanilla_pos", "alibi", "forget", "stickbreaking", "window", "noisy")
+ATTN_TYPES = ("vanilla", "vanilla_pos", "vanilla_rope", "alibi", "forget", "stickbreaking", "window", "noisy")
 
 # Stage 1 (2l, 4l) and stage 2 (125m). Vocab is the Pythia/GPT-NeoX tokenizer padded to 50,304.
 SIZES = {
@@ -37,6 +37,8 @@ class ConstrainedOPTConfig(OPTConfig):
         noisy_ref_len: int = 512,
         noise_eval_samples: int = 16,
         noise_eval_seed: int = 0,
+        rope_pct: float = 0.25,
+        rope_theta: float = 10000.0,
         **kwargs,
     ):
         if attn_type not in ATTN_TYPES:
@@ -70,6 +72,11 @@ class ConstrainedOPTConfig(OPTConfig):
         # noise off (deterministic attention output).
         self.noise_eval_samples = noise_eval_samples
         self.noise_eval_seed = noise_eval_seed
+        # Only used by attn_type="vanilla_rope": rotary embeddings (Su et al. 2021) on the first
+        # rope_pct of each head's dimensions, GPT-NeoX layout, base rope_theta. Defaults are
+        # Pythia's (rotary_pct 0.25, rotary_emb_base 10000), the benchmark's reference family.
+        self.rope_pct = rope_pct
+        self.rope_theta = rope_theta
         kwargs.setdefault("vocab_size", 50304)
         kwargs.setdefault("max_position_embeddings", 1024)
         kwargs.setdefault("do_layer_norm_before", True)
