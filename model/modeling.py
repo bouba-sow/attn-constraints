@@ -122,6 +122,14 @@ def noisy_output_std(weights: torch.Tensor, variance: torch.Tensor) -> torch.Ten
     return torch.sqrt((weights * weights * variance).sum(-1, keepdim=True))
 
 
+def causal_value_rms(v: torch.Tensor) -> torch.Tensor:
+    """RMS of a head's value vectors over positions <= i: (b, h, t, d) -> (b, h, t, 1). Causal, so
+    the noise scale at position i never depends on later tokens."""
+    sq = v.pow(2).mean(-1).cumsum(-1)  # (b, h, t)
+    count = torch.arange(1, v.shape[-2] + 1, device=v.device, dtype=sq.dtype)
+    return torch.sqrt(sq / count)[..., None]
+
+
 def precision_penalty_terms(theta: torch.Tensor, ref_len: int, tau0: float) -> tuple[torch.Tensor, int]:
     """Sum and count of tau0 * exp(-theta_h * (q - k)) over 0 <= k <= q < ref_len and heads.
 
@@ -164,6 +172,7 @@ class ConstrainedOPTAttention(nn.Module):
             self.noisy_theta = nn.Parameter(torch.full((self.num_heads,), float(config.noisy_theta_init)))
             self.noisy_tau0 = float(config.noisy_tau0)
             self.noisy_tau_floor = float(config.noisy_tau_floor)
+            self.noisy_noise = getattr(config, "noisy_noise", "absolute")
             # Noise is on in training mode. At evaluation it is on only while the causal-LM wrapper
             # averages over noise draws (noise_eval_active), drawn from noise_generator.
             self.noise_eval_active = False
@@ -197,12 +206,15 @@ class ConstrainedOPTAttention(nn.Module):
             scores = torch.matmul(q, k.transpose(-1, -2)) * self.scaling  # (b, h, t, t)
             weights = self.attention_weights(scores, key_padding_mask, fgate)
             out = torch.matmul(weights, v)
-            if self.attn_type == "noisy" and (self.training or self.noise_eval_active):
+            if self.attn_type == "noisy" and self.noisy_noise != "off" and (self.training or self.noise_eval_active):
                 pos = torch.arange(t, device=scores.device)
                 distance = (pos[:, None] - pos[None, :]).clamp(min=0)
                 variance = noisy_variance(self.decay_rate(), distance, self.noisy_tau0, self.noisy_tau_floor)
                 eps = torch.randn(out.shape, dtype=out.dtype, device=out.device, generator=self.noise_generator)
-                out = out + noisy_output_std(weights, variance) * eps
+                std = noisy_output_std(weights, variance)
+                if self.noisy_noise == "relative":
+                    std = std * causal_value_rms(v)
+                out = out + std * eps
 
         out = out.to(out_dtype).transpose(1, 2).reshape(b, t, self.embed_dim)
         return self.out_proj(out)
@@ -389,7 +401,8 @@ class ConstrainedOPTForCausalLM(ConstrainedOPTPreTrainedModel):
         return_dict: bool | None = None,
         **kwargs,  # use_cache, past_key_values, ...: accepted and ignored (no KV cache)
     ) -> CausalLMOutputWithPast:
-        n_samples = self.config.noise_eval_samples if self.config.attn_type == "noisy" else 0
+        noisy_on = self.config.attn_type == "noisy" and getattr(self.config, "noisy_noise", "absolute") != "off"
+        n_samples = self.config.noise_eval_samples if noisy_on else 0
         if self.training or n_samples <= 0:
             # Training (noisy: one noise draw per pass), every non-noisy type, and noisy with the
             # noise off at evaluation.

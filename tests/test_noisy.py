@@ -187,3 +187,58 @@ def test_noisy_training_run(tmp_path):
     assert set(final) == {"noise_off", "noise_off_first8", "k16_first8", "noise_val_samples_in_log"}
     cfg = json.loads((runs / "noisy_l0.1_2l_s1" / "final" / "config.json").read_text())
     assert (cfg["attn_type"], cfg["noisy_lambda"], cfg["noise_eval_samples"]) == ("noisy", 0.1, 16)
+
+
+# Diagnostics: noise mode (absolute / relative / off) and theta initialization.
+
+def _scale_values(model, c):
+    """v_proj *= c and out_proj /= c: the noise-free function is unchanged."""
+    with torch.no_grad():
+        for layer in model.model.decoder.layers:
+            a = layer.self_attn
+            a.v_proj.weight.mul_(c); a.v_proj.bias.mul_(c); a.out_proj.weight.div_(c)
+
+
+def test_noise_off_matches_vanilla(ids):
+    noisy, vanilla = build("noisy", seed=5, noisy_noise="off"), build("vanilla", seed=5)
+    for mode in ("eval", "train"):
+        getattr(noisy, mode)(); getattr(vanilla, mode)()
+        with torch.no_grad():
+            assert torch.allclose(noisy(input_ids=ids).logits, vanilla(input_ids=ids).logits, atol=1e-5), mode
+
+
+def test_relative_noise_is_invariant_to_value_scale(ids):
+    # Large init so the noise matters; eval mode uses seeded draws, so outputs are deterministic.
+    out = {}
+    for mode in ("absolute", "relative"):
+        a, b = build("noisy", seed=6, init_std=0.5, noisy_noise=mode), build("noisy", seed=6, init_std=0.5, noisy_noise=mode)
+        _scale_values(b, 50.0)
+        with torch.no_grad():
+            out[mode] = (a(input_ids=ids).logits, b(input_ids=ids).logits)
+    assert torch.allclose(*out["relative"], atol=1e-3)
+    assert not torch.allclose(*out["absolute"], atol=1e-3)  # absolute: bigger values beat the noise
+
+
+def test_relative_noise_is_causal(ids):
+    model = build("noisy", seed=7, init_std=0.5, noisy_noise="relative")
+    changed = ids.clone()
+    changed[:, 9:] = (ids[:, 9:] + 13) % 97
+    with torch.no_grad():
+        a, b = model(input_ids=ids).logits, model(input_ids=changed).logits
+    assert torch.allclose(a[:, :9], b[:, :9], atol=1e-5)
+
+
+def test_theta_init_option():
+    model = build("noisy", seed=1, noisy_theta_init=-4.6)
+    theta = torch.cat([a.decay_rate() for a in model.noisy_attentions()])
+    assert torch.allclose(theta, torch.full_like(theta, 0.01), atol=2e-4)
+
+
+def test_noisy_diagnostic_flags():
+    common = ["--size", "4l", "--seed", "1", "--data-root", "d", "--runs-root", "r"]
+    a = train.parse_args(["--attn", "noisy_rope_l0", "--noisy-theta-init", "-4.6", "--noisy-noise", "relative", *common])
+    assert (a.noisy_theta_init, a.noisy_noise) == (-4.6, "relative")
+    with pytest.raises(SystemExit):
+        train.parse_args(["--attn", "vanilla", "--noisy-noise", "off", *common])
+    with pytest.raises(ValueError):
+        build("noisy", noisy_noise="bogus")

@@ -161,6 +161,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--noise-val-samples", type=int, default=1,
                    help="noisy only: noise draws averaged for the periodic validation loss (1 = one draw, as Xu "
                         "et al.; 0 = noise off). The final evaluation always reports noise off and K = 16.")
+    p.add_argument("--noisy-theta-init", type=float, default=None,
+                   help="noisy only: theta before softplus at init (default 1.0, Xu et al.: theta = 1.31); "
+                        "-4.6 gives theta = 0.01")
+    p.add_argument("--noisy-noise", choices=("absolute", "relative", "off"), default=None,
+                   help="noisy only: noise scale (default absolute, Xu et al.; see ConstrainedOPTConfig)")
     p.add_argument("--noise-final-windows", type=int, default=512,
                    help="noisy only: validation windows for the final K = 16 evaluation (16 passes each)")
     p.add_argument("--wandb-project", default=os.environ.get("WANDB_PROJECT") or None,
@@ -181,6 +186,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             p.error("--window-size is only allowed with --attn window (or use --attn windowN)")
     else:
         args.window_size = spec_window
+    if args.attn_type != "noisy" and (args.noisy_theta_init is not None or args.noisy_noise is not None):
+        p.error("--noisy-theta-init and --noisy-noise only apply to noisy attention")
     if args.attn_type == "window" and args.window_size is None:
         p.error("window attention needs N: --attn windowN or --attn window --window-size N")
     args.recipe = args.recipe or DEFAULT_RECIPE[args.size]
@@ -457,7 +464,7 @@ def check_resume_args(saved: dict[str, str], args: argparse.Namespace) -> None:
             "schedule", "warmup_frac", "warmup_steps", "adam_eps", "init_std", "init_output_scale", "tie_embeddings",
             "weight_decay", "beta1", "beta2", "grad_clip", "epochs")
     if args.attn_type == "noisy":
-        keys = (*keys, "noisy_lambda")
+        keys = (*keys, "noisy_lambda", "noisy_theta_init", "noisy_noise")
     # Keys absent from an older resume.pt (written before a setting existed, e.g. stage-1 runs
     # started before the recipes were merged) are not compared; every key it has must match.
     changed = {k: (saved[k], str(getattr(args, k))) for k in keys if k in saved and saved[k] != str(getattr(args, k))}
@@ -558,6 +565,10 @@ def train_run(args: argparse.Namespace, run_dir: Path, lock: RunLock) -> int:
         window_kw["noisy_lambda"] = args.noisy_lambda
     if attn_uses_rope(args.attn):
         window_kw["rope"] = True
+    if args.noisy_theta_init is not None:
+        window_kw["noisy_theta_init"] = args.noisy_theta_init
+    if args.noisy_noise is not None:
+        window_kw["noisy_noise"] = args.noisy_noise
     config = make_config(
         args.attn_type,
         args.size,

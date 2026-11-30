@@ -11,6 +11,8 @@ from transformers import OPTConfig
 
 ATTN_TYPES = ("vanilla", "vanilla_pos", "vanilla_rope", "alibi", "forget", "stickbreaking", "window", "noisy")
 
+NOISY_NOISE_MODES = ("absolute", "relative", "off")
+
 # Stage 1 (2l, 4l) and stage 2 (125m). Vocab is the Pythia/GPT-NeoX tokenizer padded to 50,304.
 SIZES = {
     "2l": dict(num_hidden_layers=2, hidden_size=256, num_attention_heads=4, ffn_dim=1024),
@@ -40,6 +42,7 @@ class ConstrainedOPTConfig(OPTConfig):
         rope_pct: float = 0.25,
         rope_theta: float = 10000.0,
         rope: bool = False,
+        noisy_noise: str = "absolute",
         **kwargs,
     ):
         if attn_type not in ATTN_TYPES:
@@ -81,6 +84,14 @@ class ConstrainedOPTConfig(OPTConfig):
         # Rotary positions on another attention type (so far: noisy, run names noisy_rope_l<lambda>).
         # vanilla_rope always has them. Configs saved before this flag existed load with False.
         self.rope = bool(rope)
+        # How a noisy model's noise is scaled (diagnostics; Xu et al. is "absolute"):
+        # "absolute": sigma_i^2 = sum_j a_ij^2 / tau_ij, independent of the values' size;
+        # "relative": that sigma times the causal running RMS of the head's value vectors (positions
+        #             <= i), so inflating the values no longer buys a better signal-to-noise ratio;
+        # "off":      no noise in training or evaluation (theta exists but is unused).
+        if noisy_noise not in NOISY_NOISE_MODES:
+            raise ValueError(f"noisy_noise must be one of {NOISY_NOISE_MODES}, got {noisy_noise!r}")
+        self.noisy_noise = noisy_noise
         kwargs.setdefault("vocab_size", 50304)
         kwargs.setdefault("max_position_embeddings", 1024)
         kwargs.setdefault("do_layer_norm_before", True)
