@@ -1,8 +1,12 @@
 """vanilla_rope: rotary positions on q and k, nothing else changed (CPU, fp32)."""
 
+import json
 import math
 
+import numpy as np
+import pytest
 import torch
+import train
 from conftest import build
 
 from model.modeling import apply_rope, rope_cos_sin, rope_rot_dim
@@ -70,3 +74,50 @@ def test_rope_changes_outputs_vs_vanilla(ids):
         b = build("vanilla", init_std=BIG_STD)(input_ids=ids).logits
     assert torch.allclose(a[:, 0], b[:, 0], atol=1e-5)  # position 0: no rotation
     assert not torch.allclose(a[:, 1:], b[:, 1:], atol=1e-3)
+
+
+# noisy_rope_l<lambda>: noisy attention plus the same rotary positions.
+
+def test_noisy_rope_weights_match_noisy():
+    a, b = build("noisy", seed=4, rope=True), build("noisy", seed=4)
+    sa, sb = a.state_dict(), b.state_dict()
+    assert sa.keys() == sb.keys() and all(torch.equal(sa[k], sb[k]) for k in sa)
+    assert a.config.use_rope and not b.config.use_rope
+
+
+def test_noisy_rope_changes_outputs_vs_noisy(ids):
+    with torch.no_grad():
+        a = build("noisy", init_std=BIG_STD, rope=True)(input_ids=ids).logits
+        b = build("noisy", init_std=BIG_STD)(input_ids=ids).logits
+    assert torch.allclose(a[:, 0], b[:, 0], atol=1e-5)  # position 0: no rotation, same seeded noise
+    assert not torch.allclose(a[:, 1:], b[:, 1:], atol=1e-3)
+
+
+@pytest.mark.parametrize("spec, lam", [("noisy_rope_l0", 0.0), ("noisy_rope_l0.01", 0.01), ("noisy_rope_l1", 1.0)])
+def test_parse_noisy_rope_spec(spec, lam):
+    assert train.parse_attn_spec(spec) == ("noisy", None, lam)
+    assert train.attn_uses_rope(spec) and not train.attn_uses_rope(spec.replace("_rope", ""))
+    a = train.parse_args(["--attn", spec, "--size", "125m", "--seed", "2", "--data-root", "d", "--runs-root", "r"])
+    assert (a.run_name, a.attn_type, a.noisy_lambda) == (f"{spec}_125m_s2", "noisy", lam)
+
+
+@pytest.mark.parametrize("bad", ["noisy_rope", "noisy_rope_l", "rope_noisy_l0.1", "noisy_l0.1_rope"])
+def test_parse_noisy_rope_rejects(bad):
+    with pytest.raises(ValueError):
+        train.parse_attn_spec(bad)
+
+
+def test_noisy_rope_training_run_saves_rope_config(tmp_path):
+    root = tmp_path / "data"
+    (root / "tokenizer").mkdir(parents=True)
+    stream = np.tile(np.arange(2, 50, dtype=np.uint16), 400)
+    stream.tofile(root / "train.bin")
+    stream[:2000].tofile(root / "val.bin")
+    (root / "manifest.json").write_text(json.dumps({"train": {"sha256": "x"}, "val": {"sha256": "y"}}))
+    args = ["--attn", "noisy_rope_l0.1", "--size", "2l", "--seed", "1", "--seq-len", "32", "--batch-seqs", "4",
+            "--micro-batch", "2", "--max-steps", "3", "--eval-every", "3", "--eval-batch", "4", "--ckpt-every", "100",
+            "--resume-every", "1000", "--log-every", "1", "--device", "cpu", "--noise-final-windows", "8",
+            "--data-root", str(root), "--runs-root", str(tmp_path / "runs")]
+    assert train.main(args) == 0
+    cfg = json.loads((tmp_path / "runs" / "noisy_rope_l0.1_2l_s1" / "final" / "config.json").read_text())
+    assert (cfg["attn_type"], cfg["noisy_lambda"], cfg["rope"], cfg["rope_pct"]) == ("noisy", 0.1, True, 0.25)

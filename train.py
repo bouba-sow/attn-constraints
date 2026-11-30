@@ -74,7 +74,12 @@ RECIPES = {
 DEFAULT_RECIPE = {"2l": "stage1", "4l": "stage1", "125m": "opt", "test": "stage1"}
 
 
-NOISY_SPEC = re.compile(r"noisy_l((?:0|[1-9][0-9]*)(?:\.[0-9]+)?)")
+NOISY_SPEC = re.compile(r"noisy(?:_rope)?_l((?:0|[1-9][0-9]*)(?:\.[0-9]+)?)")
+
+
+def attn_uses_rope(attn: str) -> bool:
+    """True for noisy_rope_l<lambda>: noisy attention plus vanilla_rope's rotary positions."""
+    return attn.startswith("noisy_rope_l")
 
 
 def parse_attn_spec(attn: str, parser: argparse.ArgumentParser | None = None) -> tuple[str, int | None, float | None]:
@@ -83,6 +88,7 @@ def parse_attn_spec(attn: str, parser: argparse.ArgumentParser | None = None) ->
     'forget' -> ('forget', None, None); 'window4' -> ('window', 4, None) (plain 'window' keeps the
     config default, 3); 'noisy_l0.01' -> ('noisy', None, 0.01). A noisy model needs its lambda in
     the name (noisy_l0, noisy_l0.001, ..., noisy_l1), so run names say which constraint they used.
+    'noisy_rope_l0.01' is the same with rotary positions (``attn_uses_rope``).
     """
     if attn in ATTN_TYPES and attn != "noisy":
         return attn, None, None
@@ -92,7 +98,7 @@ def parse_attn_spec(attn: str, parser: argparse.ArgumentParser | None = None) ->
     m = NOISY_SPEC.fullmatch(attn)
     if m is not None:
         return "noisy", None, float(m.group(1))
-    msg = f"--attn must be one of {tuple(a for a in ATTN_TYPES if a != 'noisy')}, windowN or noisy_l<lambda>, got {attn!r}"
+    msg = f"--attn must be one of {tuple(a for a in ATTN_TYPES if a != 'noisy')}, windowN, noisy_l<lambda> or noisy_rope_l<lambda>, got {attn!r}"
     if parser is not None:
         parser.error(msg)
     raise ValueError(msg)
@@ -550,6 +556,8 @@ def train_run(args: argparse.Namespace, run_dir: Path, lock: RunLock) -> int:
     window_kw = {} if args.window_size is None else {"window_size": args.window_size}
     if args.noisy_lambda is not None:
         window_kw["noisy_lambda"] = args.noisy_lambda
+    if attn_uses_rope(args.attn):
+        window_kw["rope"] = True
     config = make_config(
         args.attn_type,
         args.size,

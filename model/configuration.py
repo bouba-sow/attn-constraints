@@ -39,6 +39,7 @@ class ConstrainedOPTConfig(OPTConfig):
         noise_eval_seed: int = 0,
         rope_pct: float = 0.25,
         rope_theta: float = 10000.0,
+        rope: bool = False,
         **kwargs,
     ):
         if attn_type not in ATTN_TYPES:
@@ -77,6 +78,9 @@ class ConstrainedOPTConfig(OPTConfig):
         # Pythia's (rotary_pct 0.25, rotary_emb_base 10000), the benchmark's reference family.
         self.rope_pct = rope_pct
         self.rope_theta = rope_theta
+        # Rotary positions on another attention type (so far: noisy, run names noisy_rope_l<lambda>).
+        # vanilla_rope always has them. Configs saved before this flag existed load with False.
+        self.rope = bool(rope)
         kwargs.setdefault("vocab_size", 50304)
         kwargs.setdefault("max_position_embeddings", 1024)
         kwargs.setdefault("do_layer_norm_before", True)
@@ -99,6 +103,10 @@ class ConstrainedOPTConfig(OPTConfig):
     @property
     def use_positions(self) -> bool:
         return self.attn_type == "vanilla_pos"
+
+    @property
+    def use_rope(self) -> bool:
+        return self.attn_type == "vanilla_rope" or self.rope
 
 
 def make_config(attn_type: str, size: str, **overrides) -> ConstrainedOPTConfig:

@@ -13,7 +13,8 @@ Attention types (s_ij = q_i . k_j / sqrt(d_head), causal j <= i):
   position embeddings (OPT's, offset 2); every other type has none (NoPE).
 * ``vanilla_rope``: softmax(s) with rotary position embeddings on q and k (GPT-NeoX/Pythia
   layout: the first ``rope_pct`` of each head's dimensions, halves rotated, base ``rope_theta``).
-  No parameters, so its weights are bit-identical to ``vanilla`` for the same seed.
+  No parameters, so its weights are bit-identical to ``vanilla`` for the same seed. The same
+  rotation is applied to ``noisy`` when ``config.rope`` is set (run names ``noisy_rope_l<lambda>``).
 * ``alibi``: softmax(s_ij - m_h (i - j)), fixed Press et al. slopes m_h > 0.
 * ``forget``: softmax(s_ij + F_i - F_j), F_i = sum_{t<=i} log sigmoid(w_h . x_t + b_h) (FoX).
 * ``stickbreaking``: A_ij = sigmoid(s_ij) prod_{j<k<=i} (1 - sigmoid(s_ik)), no softmax and
@@ -272,7 +273,7 @@ class ConstrainedOPTDecoder(nn.Module):
             )
         else:
             self.embed_positions = None
-        self.rope_rot_dim = rope_rot_dim(config) if config.attn_type == "vanilla_rope" else None
+        self.rope_rot_dim = rope_rot_dim(config) if config.use_rope else None
         self.rope_theta = float(config.rope_theta)
         self.final_layer_norm = nn.LayerNorm(
             config.hidden_size, elementwise_affine=config.layer_norm_elementwise_affine
