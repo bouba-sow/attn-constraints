@@ -174,3 +174,17 @@ def test_bf16_autocast_runs_and_stays_finite(ids):
         with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
             logits = model(input_ids=ids).logits
         assert torch.isfinite(logits.float()).all(), attn
+
+
+def test_alibi_x_spec_scales_slopes_and_saves_in_config(tmp_path):
+    import train
+    assert train.parse_attn_spec("alibi_x2") == ("alibi", None, None)
+    assert train.alibi_slope_scale("alibi_x2") == 2.0 and train.alibi_slope_scale("alibi") is None
+    with pytest.raises(ValueError):
+        train.parse_attn_spec("alibi_x")
+    m = build("alibi", alibi_slope_scale=2.0)
+    assert m.model.decoder.layers[0].self_attn.alibi_slopes == [2 * s for s in alibi_slopes(4)]
+    m.save_pretrained(tmp_path)
+    from model.modeling import ConstrainedOPTForCausalLM
+    re = ConstrainedOPTForCausalLM.from_pretrained(tmp_path)
+    assert re.model.decoder.layers[0].self_attn.alibi_slopes == [2 * s for s in alibi_slopes(4)]

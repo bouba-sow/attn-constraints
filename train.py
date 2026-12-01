@@ -77,6 +77,16 @@ DEFAULT_RECIPE = {"2l": "stage1", "4l": "stage1", "125m": "opt", "test": "stage1
 NOISY_SPEC = re.compile(r"noisy(?:_rope)?_l((?:0|[1-9][0-9]*)(?:\.[0-9]+)?)")
 
 
+ALIBI_SPEC = re.compile(r"alibi_x((?:0|[1-9][0-9]*)(?:\.[0-9]+)?)")
+
+
+def alibi_slope_scale(attn: str) -> float | None:
+    """alibi_x<k> -> k: ALiBi with Press et al.'s slopes multiplied by k (alibi_x2 = twice the
+    distance penalty). None for any other name, including plain 'alibi' (scale 1)."""
+    m = ALIBI_SPEC.fullmatch(attn)
+    return float(m.group(1)) if m is not None else None
+
+
 def attn_uses_rope(attn: str) -> bool:
     """True for noisy_rope_l<lambda>: noisy attention plus vanilla_rope's rotary positions."""
     return attn.startswith("noisy_rope_l")
@@ -98,7 +108,9 @@ def parse_attn_spec(attn: str, parser: argparse.ArgumentParser | None = None) ->
     m = NOISY_SPEC.fullmatch(attn)
     if m is not None:
         return "noisy", None, float(m.group(1))
-    msg = f"--attn must be one of {tuple(a for a in ATTN_TYPES if a != 'noisy')}, windowN, noisy_l<lambda> or noisy_rope_l<lambda>, got {attn!r}"
+    if alibi_slope_scale(attn) is not None:
+        return "alibi", None, None
+    msg = f"--attn must be one of {tuple(a for a in ATTN_TYPES if a != 'noisy')}, windowN, alibi_x<k>, noisy_l<lambda> or noisy_rope_l<lambda>, got {attn!r}"
     if parser is not None:
         parser.error(msg)
     raise ValueError(msg)
@@ -119,6 +131,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--attn", required=True, metavar="ATTN",
                    help=f"one of {tuple(a for a in ATTN_TYPES if a != 'noisy')}, windowN (window attention "
                         "over the last N tokens, current one included: the hard N-gram models, e.g. window3), "
+                        "alibi_x<k> (ALiBi with slopes times k, e.g. alibi_x2), "
                         "or noisy_l<lambda> (Xu et al. 2026 noisy attention with penalty weight lambda, "
                         "e.g. noisy_l0.01)")
     p.add_argument("--size", required=True, choices=tuple(SIZES))
@@ -565,6 +578,8 @@ def train_run(args: argparse.Namespace, run_dir: Path, lock: RunLock) -> int:
         window_kw["noisy_lambda"] = args.noisy_lambda
     if attn_uses_rope(args.attn):
         window_kw["rope"] = True
+    if alibi_slope_scale(args.attn) is not None:
+        window_kw["alibi_slope_scale"] = alibi_slope_scale(args.attn)
     if args.noisy_theta_init is not None:
         window_kw["noisy_theta_init"] = args.noisy_theta_init
     if args.noisy_noise is not None:
