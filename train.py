@@ -87,9 +87,13 @@ def alibi_slope_scale(attn: str) -> float | None:
     return float(m.group(1)) if m is not None else None
 
 
+WINDOW_ROPE_SPEC = re.compile(r"window([1-9][0-9]*)_rope")
+
+
 def attn_uses_rope(attn: str) -> bool:
-    """True for noisy_rope_l<lambda>: noisy attention plus vanilla_rope's rotary positions."""
-    return attn.startswith("noisy_rope_l")
+    """True for noisy_rope_l<lambda> and window<N>_rope: that attention plus vanilla_rope's rotary
+    positions (same rope_pct and rope_theta)."""
+    return attn.startswith("noisy_rope_l") or WINDOW_ROPE_SPEC.fullmatch(attn) is not None
 
 
 def parse_attn_spec(attn: str, parser: argparse.ArgumentParser | None = None) -> tuple[str, int | None, float | None]:
@@ -98,11 +102,12 @@ def parse_attn_spec(attn: str, parser: argparse.ArgumentParser | None = None) ->
     'forget' -> ('forget', None, None); 'window4' -> ('window', 4, None) (plain 'window' keeps the
     config default, 3); 'noisy_l0.01' -> ('noisy', None, 0.01). A noisy model needs its lambda in
     the name (noisy_l0, noisy_l0.001, ..., noisy_l1), so run names say which constraint they used.
-    'noisy_rope_l0.01' is the same with rotary positions (``attn_uses_rope``).
+    'noisy_rope_l0.01' is the same with rotary positions (``attn_uses_rope``), and so is
+    'window4_rope' -> ('window', 4, None).
     """
     if attn in ATTN_TYPES and attn != "noisy":
         return attn, None, None
-    m = re.fullmatch(r"window([1-9][0-9]*)", attn)
+    m = re.fullmatch(r"window([1-9][0-9]*)", attn) or WINDOW_ROPE_SPEC.fullmatch(attn)
     if m is not None:
         return "window", int(m.group(1)), None
     m = NOISY_SPEC.fullmatch(attn)
@@ -110,7 +115,7 @@ def parse_attn_spec(attn: str, parser: argparse.ArgumentParser | None = None) ->
         return "noisy", None, float(m.group(1))
     if alibi_slope_scale(attn) is not None:
         return "alibi", None, None
-    msg = f"--attn must be one of {tuple(a for a in ATTN_TYPES if a != 'noisy')}, windowN, alibi_x<k>, noisy_l<lambda> or noisy_rope_l<lambda>, got {attn!r}"
+    msg = f"--attn must be one of {tuple(a for a in ATTN_TYPES if a != 'noisy')}, windowN, windowN_rope, alibi_x<k>, noisy_l<lambda> or noisy_rope_l<lambda>, got {attn!r}"
     if parser is not None:
         parser.error(msg)
     raise ValueError(msg)
@@ -130,7 +135,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--attn", required=True, metavar="ATTN",
                    help=f"one of {tuple(a for a in ATTN_TYPES if a != 'noisy')}, windowN (window attention "
-                        "over the last N tokens, current one included: the hard N-gram models, e.g. window3), "
+                        "over the last N tokens, current one included: the hard N-gram models, e.g. window3; windowN_rope adds "
+                        "vanilla_rope's rotary positions), "
                         "alibi_x<k> (ALiBi with slopes times k, e.g. alibi_x2), "
                         "or noisy_l<lambda> (Xu et al. 2026 noisy attention with penalty weight lambda, "
                         "e.g. noisy_l0.01)")
@@ -213,7 +219,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("--data-root and --runs-root are required when $SCRATCH is not set")
     if args.batch_seqs % args.micro_batch:
         p.error("--batch-seqs must be a multiple of --micro-batch")
-    args.attn_label = f"window{args.window_size}" if args.attn_type == "window" else args.attn
+    if args.attn_type == "window" and not attn_uses_rope(args.attn):
+        args.attn_label = f"window{args.window_size}"
+    else:
+        args.attn_label = args.attn  # includes window<N>_rope, so RoPE windows get their own run names
     args.run_name = args.run_name or f"{args.attn_label}_{args.size}_s{args.seed}"
     return args
 

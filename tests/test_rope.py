@@ -121,3 +121,78 @@ def test_noisy_rope_training_run_saves_rope_config(tmp_path):
     assert train.main(args) == 0
     cfg = json.loads((tmp_path / "runs" / "noisy_rope_l0.1_2l_s1" / "final" / "config.json").read_text())
     assert (cfg["attn_type"], cfg["noisy_lambda"], cfg["rope"], cfg["rope_pct"]) == ("noisy", 0.1, True, 0.25)
+
+
+# window<N>_rope: the hard N-gram (window) models plus the same rotary positions.
+
+def test_window_rope_weights_match_window():
+    a, b = build("window", seed=5, window_size=3, rope=True), build("window", seed=5, window_size=3)
+    sa, sb = a.state_dict(), b.state_dict()
+    assert sa.keys() == sb.keys() and all(torch.equal(sa[k], sb[k]) for k in sa)
+    assert a.config.use_rope and not b.config.use_rope
+    assert rope_rot_dim(a.config) == rope_rot_dim(build("vanilla_rope").config)
+
+
+def test_window_rope_changes_outputs_vs_window(ids):
+    with torch.no_grad():
+        a = build("window", window_size=3, init_std=BIG_STD, rope=True)(input_ids=ids).logits
+        b = build("window", window_size=3, init_std=BIG_STD)(input_ids=ids).logits
+    assert torch.allclose(a[:, 0], b[:, 0], atol=1e-5)  # position 0: no rotation
+    assert not torch.allclose(a[:, 1:], b[:, 1:], atol=1e-3)
+
+
+def test_window_rope_keeps_the_window(ids):
+    # Changing a token outside every layer's reach (L x (N - 1) + 1 tokens back) leaves the output unchanged.
+    model = build("window", window_size=3, init_std=BIG_STD, rope=True)
+    n_layers = model.config.num_hidden_layers
+    reach = n_layers * 2 + 1
+    t = ids.shape[1]
+    changed = ids.clone()
+    changed[:, 0] = (changed[:, 0] + 1) % 97
+    with torch.no_grad():
+        a, b = model(input_ids=ids).logits, model(input_ids=changed).logits
+    assert torch.allclose(a[:, reach:], b[:, reach:], atol=1e-5)
+    assert not torch.allclose(a[:, :reach], b[:, :reach], atol=1e-3)
+    assert reach < t
+
+
+def test_window_rope_matches_vanilla_rope_when_window_covers_everything(ids):
+    # With N >= sequence length the window mask is a no-op, so window<N>_rope == vanilla_rope.
+    with torch.no_grad():
+        a = build("window", seed=6, window_size=ids.shape[1], init_std=BIG_STD, rope=True)(input_ids=ids).logits
+        b = build("vanilla_rope", seed=6, init_std=BIG_STD)(input_ids=ids).logits
+    assert torch.allclose(a, b, atol=1e-5)
+
+
+@pytest.mark.parametrize("spec, n", [("window2_rope", 2), ("window13_rope", 13), ("window25_rope", 25)])
+def test_parse_window_rope_spec(spec, n):
+    assert train.parse_attn_spec(spec) == ("window", n, None)
+    assert train.attn_uses_rope(spec) and not train.attn_uses_rope(spec.replace("_rope", ""))
+    a = train.parse_args(["--attn", spec, "--size", "2l", "--seed", "3", "--data-root", "d", "--runs-root", "r"])
+    assert (a.run_name, a.attn_type, a.window_size, a.attn_label) == (f"{spec}_2l_s3", "window", n, spec)
+    plain = train.parse_args(["--attn", f"window{n}", "--size", "2l", "--seed", "3", "--data-root", "d", "--runs-root", "r"])
+    assert plain.run_name == f"window{n}_2l_s3" and not train.attn_uses_rope(plain.attn)
+
+
+@pytest.mark.parametrize("bad", ["window_rope", "window0_rope", "rope_window3", "window3_rope_l0.1", "window3rope"])
+def test_parse_window_rope_rejects(bad):
+    with pytest.raises(ValueError):
+        train.parse_attn_spec(bad)
+
+
+def test_window_rope_training_run_saves_rope_config(tmp_path):
+    root = tmp_path / "data"
+    (root / "tokenizer").mkdir(parents=True)
+    stream = np.tile(np.arange(2, 50, dtype=np.uint16), 400)
+    stream.tofile(root / "train.bin")
+    stream[:2000].tofile(root / "val.bin")
+    (root / "manifest.json").write_text(json.dumps({"train": {"sha256": "x"}, "val": {"sha256": "y"}}))
+    args = ["--attn", "window7_rope", "--size", "2l", "--seed", "1", "--seq-len", "32", "--batch-seqs", "4",
+            "--micro-batch", "2", "--max-steps", "3", "--eval-every", "3", "--eval-batch", "4", "--ckpt-every", "100",
+            "--resume-every", "1000", "--log-every", "1", "--device", "cpu",
+            "--data-root", str(root), "--runs-root", str(tmp_path / "runs")]
+    assert train.main(args) == 0
+    run = tmp_path / "runs" / "window7_rope_2l_s1"
+    cfg = json.loads((run / "final" / "config.json").read_text())
+    assert (cfg["attn_type"], cfg["window_size"], cfg["rope"], cfg["rope_pct"], cfg["rope_theta"]) == ("window", 7, True, 0.25, 10000.0)
+    assert json.loads((run / "run_config.json").read_text())["args"]["attn"] == "window7_rope"

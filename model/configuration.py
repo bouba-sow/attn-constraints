@@ -81,7 +81,8 @@ class ConstrainedOPTConfig(OPTConfig):
         # Pythia's (rotary_pct 0.25, rotary_emb_base 10000), the benchmark's reference family.
         self.rope_pct = rope_pct
         self.rope_theta = rope_theta
-        # Rotary positions on another attention type (so far: noisy, run names noisy_rope_l<lambda>).
+        # Rotary positions on another attention type (noisy: run names noisy_rope_l<lambda>; window:
+        # window<N>_rope).
         # vanilla_rope always has them. Configs saved before this flag existed load with False.
         self.rope = bool(rope)
         # How a noisy model's noise is scaled (diagnostics; Xu et al. is "absolute"):

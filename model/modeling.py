@@ -14,7 +14,8 @@ Attention types (s_ij = q_i . k_j / sqrt(d_head), causal j <= i):
 * ``vanilla_rope``: softmax(s) with rotary position embeddings on q and k (GPT-NeoX/Pythia
   layout: the first ``rope_pct`` of each head's dimensions, halves rotated, base ``rope_theta``).
   No parameters, so its weights are bit-identical to ``vanilla`` for the same seed. The same
-  rotation is applied to ``noisy`` when ``config.rope`` is set (run names ``noisy_rope_l<lambda>``).
+  rotation is applied to ``noisy`` and ``window`` when ``config.rope`` is set (run names
+  ``noisy_rope_l<lambda>``, ``window<N>_rope``).
 * ``alibi``: softmax(s_ij - m_h (i - j)), fixed Press et al. slopes m_h > 0.
 * ``forget``: softmax(s_ij + F_i - F_j), F_i = sum_{t<=i} log sigmoid(w_h . x_t + b_h) (FoX).
 * ``stickbreaking``: A_ij = sigmoid(s_ij) prod_{j<k<=i} (1 - sigmoid(s_ik)), no softmax and
